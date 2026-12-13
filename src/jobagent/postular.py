@@ -16,6 +16,9 @@ operator — in practice Claude Code following the `postular` skill — into `pl
     skills:                      # optional: replace a skills line by its label prefix
       "Cloud & FinOps": "Cloud & FinOps: ..."
     sources: {"Cloud Solutions Architect": ["csa-ai-arch", ...]}   # achievement ids backing each role (audit)
+    market: latam                # us-remote | latam | peru | multilateral: what the reader's market expects
+    photo: true                  # optional: <master-dir>/Fotos/CV - foto.jpg (or a path), top right of page 1
+    eligibility: "..."           # optional: appended to the contact line (citizenship, relocation, contractor)
 
 `build` copies the master CV, swaps only text (formatting, styles and layout are kept), then scores ATS
 coverage against the posting's keywords, runs `cvcheck` (unbacked claims, expired certifications, the posting's
@@ -37,6 +40,9 @@ import yaml
 from jobagent import ats, cvcheck
 
 SUMMARY_HEADINGS = {"PROFESSIONAL SUMMARY", "RESUMEN PROFESIONAL", "PERFIL PROFESIONAL"}
+MARKETS = ("us-remote", "latam", "peru", "multilateral")
+NO_PHOTO = ("us-remote", "multilateral")     # anti-discrimination norms: a photo can get the CV set aside
+PHOTO_WIDTH_CM = 2.0
 SECTION_HEADINGS = {"EDUCATION", "EDUCACIÓN", "FORMACIÓN ACADÉMICA", "SKILLS & CERTIFICATIONS",
                     "COMPETENCIAS & CERTIFICACIONES", "WORK EXPERIENCE", "EXPERIENCIA PROFESIONAL", "EXPERIENCIA LABORAL"}
 
@@ -82,11 +88,46 @@ def _is_bullet(p) -> bool:
     return p.style.name.startswith("List")
 
 
-def apply_plan(master: Path, plan: dict, out: Path) -> None:
+def photo_path(plan: dict, master_dir: Path) -> Path | None:
+    v = plan.get("photo")
+    if not v:
+        return None
+    return master_dir / "Fotos" / "CV - foto.jpg" if v is True else Path(v)
+
+
+def _add_photo(d, path: Path, width_cm: float = PHOTO_WIDTH_CM) -> None:
+    """Floating picture at the top right of page 1, anchored to the name; text wraps around it."""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls, qn
+    from docx.shared import Cm
+
+    run = d.paragraphs[0].add_run()
+    run.add_picture(str(path), width=Cm(width_cm))
+    inline = run._r.find(".//" + qn("wp:inline"))
+    ext = inline.find(qn("wp:extent"))
+    gap = int(Cm(0.3))
+    anchor = parse_xml(
+        f'<wp:anchor {nsdecls("wp")} distT="0" distB="0" distL="{gap}" distR="0" simplePos="0" relativeHeight="1"'
+        ' behindDoc="0" locked="0" layoutInCell="1" allowOverlap="0">'
+        '<wp:simplePos x="0" y="0"/>'
+        '<wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH>'
+        '<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>'
+        f'<wp:extent cx="{ext.get("cx")}" cy="{ext.get("cy")}"/>'
+        '<wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="left"/></wp:anchor>')
+    for tag in ("wp:docPr", "wp:cNvGraphicFramePr", "a:graphic"):
+        el = inline.find(qn(tag))
+        if el is not None:
+            anchor.append(el)
+    inline.getparent().replace(inline, anchor)
+
+
+def apply_plan(master: Path, plan: dict, out: Path, photo: Path | None = None) -> None:
     d = docx.Document(master)
     ps = d.paragraphs
     if plan.get("headline"):
         _set_text(ps[1], plan["headline"])
+    if plan.get("eligibility"):
+        _set_text(ps[2], f'{ps[2].text.rstrip()} | {plan["eligibility"].strip()}')
     if plan.get("summary"):
         i = next(i for i, p in enumerate(ps) if p.text.strip().upper() in SUMMARY_HEADINGS)
         _set_text(ps[i + 1], plan["summary"])
@@ -122,6 +163,8 @@ def apply_plan(master: Path, plan: dict, out: Path) -> None:
         if p is None:
             sys.exit(f"skills line not found: {prefix!r}")
         _set_text(p, text)
+    if photo:
+        _add_photo(d, photo)
     out.parent.mkdir(parents=True, exist_ok=True)
     d.save(out)
 
@@ -148,7 +191,8 @@ def build(data_dir: Path, work: Path, plan_path: Path, out: Path, pages: bool, m
     plan = yaml.safe_load(plan_path.read_text(encoding="utf-8"))
     lang = plan.get("lang") or job["lang"] or "en"
     master = next(master_dir.glob(f"CV - * - {lang.upper()} 20??.docx"))
-    apply_plan(master, plan, out)
+    photo = photo_path(plan, master_dir)
+    apply_plan(master, plan, out, photo if photo and photo.exists() else None)
     text = docx_text(out)
     after, missing = ats.coverage(job["keywords"], text)
     base, _ = ats.coverage(job["keywords"], docx_text(master))
@@ -156,6 +200,7 @@ def build(data_dir: Path, work: Path, plan_path: Path, out: Path, pages: bool, m
     chk = cvcheck.check(plan, text, job,
                         yaml.safe_load((profile / "experience.yml").read_text(encoding="utf-8")),
                         yaml.safe_load((profile / "credentials.yml").read_text(encoding="utf-8"))["certifications"])
+    chk["errors"] += market_errors(plan, photo)
     result = {"cv": str(out), "master": master.name, "lang": lang, "ats_master": base, "ats_after": after,
               "ats_before_issue": job["ats_before"], "missing": missing,
               "pages": page_count(out) if pages else None, "check": chk, "sources": plan.get("sources", {})}
@@ -165,6 +210,19 @@ def build(data_dir: Path, work: Path, plan_path: Path, out: Path, pages: bool, m
     for e in chk["errors"]:
         print(f"ERROR: {e}")
     return result
+
+
+def market_errors(plan: dict, photo: Path | None) -> list[str]:
+    """The plan states its market, and a photo goes only where that market expects one."""
+    market = plan.get("market")
+    if market not in MARKETS:
+        return [f"plan.market must be one of {', '.join(MARKETS)} (got {market!r})"]
+    errs = []
+    if photo and market in NO_PHOTO:
+        errs.append(f"photo on a {market} CV: leave it out (anti-discrimination norms)")
+    if photo and not photo.exists():
+        errs.append(f"photo not found: {photo}")
+    return errs
 
 
 def publish(data_dir: Path, issue: int, work: Path, deck: str | None) -> None:

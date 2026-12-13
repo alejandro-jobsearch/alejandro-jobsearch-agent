@@ -1361,3 +1361,46 @@ def test_lang_other_than_spanish_uses_english_cv():
     assert scoring.LLMScore.model_validate_json(_score_json("pt")).lang == "en"
     assert scoring.LLMScore.model_validate_json(_score_json("ES")).lang == "es"
     assert scoring.LLMScore.model_validate_json(_score_json("en")).lang == "en"
+
+
+# --- CV by market: photo only where expected, eligibility on the contact line (2026-12-13) ---
+
+def _tiny_png(path):
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    raw = b"".join(b"\x00" + b"\xff\xff\xff" * 3 for _ in range(4))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 3, 4, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+    return path
+
+
+def test_market_errors_photo_rules(tmp_path):
+    from jobagent import postular
+    photo = _tiny_png(tmp_path / "p.png")
+    assert postular.market_errors({"market": "peru"}, photo) == []
+    assert postular.market_errors({"market": "latam"}, None) == []
+    assert "photo on a us-remote" in postular.market_errors({"market": "us-remote"}, photo)[0]
+    assert "plan.market" in postular.market_errors({}, None)[0]
+    assert "not found" in postular.market_errors({"market": "peru"}, tmp_path / "none.jpg")[0]
+    assert postular.photo_path({"photo": True}, tmp_path) == tmp_path / "Fotos" / "CV - foto.jpg"
+    assert postular.photo_path({}, tmp_path) is None
+
+
+def test_apply_plan_adds_floating_photo_and_eligibility(tmp_path):
+    import docx
+    from jobagent import postular
+    master = tmp_path / "m.docx"
+    d = docx.Document()
+    for t in ("NAME", "Old headline", "Lima | +51 | me@x"):
+        d.add_paragraph(t)
+    d.save(master)
+    out = tmp_path / "o.docx"
+    postular.apply_plan(master, {"headline": "New", "eligibility": "Open to relocation"}, out,
+                        _tiny_png(tmp_path / "p.png"))
+    o = docx.Document(out)
+    assert [p.text for p in o.paragraphs][:3] == ["NAME", "New", "Lima | +51 | me@x | Open to relocation"]
+    xml = o.paragraphs[0]._p.xml
+    assert "wp:anchor" in xml and "wp:inline" not in xml and "<wp:align>right</wp:align>" in xml
