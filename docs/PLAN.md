@@ -176,3 +176,7 @@ No se ejecuta su código. Solo se usa como referencia de diseño.
 - Nuevo `sources/origin.py`: busca el aviso en Greenhouse, Lever o Ashby (link del RSS, o board con el nombre de la empresa y el mismo título; si hay varias variantes regionales no adivina) y usa esa ubicación y `apply_url`. Las páginas de WWR tienen desafío de Cloudflare y no se visitan.
 - Si no se encuentra, o el ATS solo dice "Remote", el aviso queda con `Job.region_unverified`: el LLM recibe una nota y `scoring._apply_board_rule` baja `peru_ok` a `unclear` (sin pesos de carril).
 - Las búsquedas en ATS solo se hacen para avisos que pasan el filtro de título y son nuevos (`keep`, como JobSpy).
+
+**2026-12-13 — Tope diario de OpenRouter y avisos en portugués**
+- Con Nemotron free (desde 2026-11-21) los días con más de ~50 vacantes nuevas quedaban sin puntuar hasta el día siguiente (05-dic: 33 de 102). Al recibir `429 ... free-models-per-day`, `llm.fall_back` pasa el resto de la corrida a MaaS (si `MAAS_BASE_URL` y `MAAS_API_KEY` están). Los 429 por minuto no cambian de proveedor.
+- `LLMScore.lang` acepta cualquier idioma: "es" usa el CV ES y el resto (p. ej. "pt") el EN. Antes un aviso en portugués fallaba la validación en cada intento.

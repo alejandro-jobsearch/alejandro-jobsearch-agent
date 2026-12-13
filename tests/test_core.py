@@ -1289,3 +1289,75 @@ def test_origin_follows_an_ats_link_in_the_listing_html(monkeypatch):
     got = Resolver().check(j, raw)          # neither the name nor the title would find it: the link and id do
     assert got.location == "Remote - US" and not got.region_unverified
     assert Resolver().check(j).region_unverified
+
+
+# --- OpenRouter daily cap -> MaaS for the rest of the run; non-Spanish postings use the EN CV (2026-12-13) ---
+
+def _llm_env(monkeypatch):
+    from jobagent import llm
+    monkeypatch.setattr(llm, "_fallen_back", False)
+    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "o")
+    monkeypatch.setenv("MAAS_BASE_URL", "https://maas.test/v1")
+    monkeypatch.setenv("MAAS_API_KEY", "m")
+    monkeypatch.setenv("MAAS_MODEL", "glm-x")
+    return llm
+
+
+def _status_error(code: int, msg: str):
+    import httpx
+    from openai import APIStatusError
+    req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    return APIStatusError(msg, response=httpx.Response(code, request=req), body=None)
+
+
+def _score_json(lang="es"):
+    import json
+    return json.dumps({"dims": {d: 50 for d in scoring.DIMENSIONS}, "requires_operator_leadership": False,
+                       "lane": "B", "lang": lang, "english_work": "unspecified", "seniority_real": "lead",
+                       "gaps": [], "summary": "ok", "keywords": []})
+
+
+def _fake_client(monkeypatch, fail_on: str | None, calls: list, content=None):
+    """Chat client whose create() raises OpenRouter's daily cap while `fail_on` is the model in use."""
+    from types import SimpleNamespace as NS
+    from jobagent import llm
+
+    def create(model, **kw):
+        calls.append(model)
+        if model == fail_on:
+            raise _status_error(429, "Error code: 429 - Rate limit exceeded: free-models-per-day. Add 10 credits")
+        return NS(choices=[NS(message=NS(content=content or _score_json()))])
+    monkeypatch.setattr(scoring, "client", lambda: NS(chat=NS(completions=NS(create=create))))
+    monkeypatch.setattr(scoring, "model", llm.model)
+
+
+def test_openrouter_daily_cap_falls_back_to_maas(monkeypatch):
+    llm = _llm_env(monkeypatch)
+    calls = []
+    _fake_client(monkeypatch, llm.OPENROUTER_MODEL, calls)
+    job = Job(source="x", company="C", title="Head of AI", url="https://x/1")
+    s = scoring.score(job, "criteria")
+    assert s.lane == "B" and calls == [llm.OPENROUTER_MODEL, "glm-x"]
+    assert llm.provider() == "maas" and llm.configured() == "openrouter"
+    scoring.score(job, "criteria")                  # the rest of the run stays on MaaS
+    assert calls[-1] == "glm-x" and calls.count(llm.OPENROUTER_MODEL) == 1
+
+
+def test_no_fallback_for_other_errors_or_without_maas(monkeypatch):
+    import pytest
+    llm = _llm_env(monkeypatch)
+    assert not llm.fall_back(_status_error(429, "Rate limit exceeded: free-models-per-min"))
+    assert not llm.fall_back(_status_error(500, "per-day"))
+    monkeypatch.delenv("MAAS_API_KEY")
+    calls = []
+    _fake_client(monkeypatch, llm.OPENROUTER_MODEL, calls)
+    with pytest.raises(Exception, match="per-day"):
+        scoring.score(Job(source="x", company="C", title="T", url="https://x/2"), "criteria")
+    assert llm.provider() == "openrouter"
+
+
+def test_lang_other_than_spanish_uses_english_cv():
+    assert scoring.LLMScore.model_validate_json(_score_json("pt")).lang == "en"
+    assert scoring.LLMScore.model_validate_json(_score_json("ES")).lang == "es"
+    assert scoring.LLMScore.model_validate_json(_score_json("en")).lang == "en"

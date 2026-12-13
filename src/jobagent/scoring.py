@@ -3,9 +3,10 @@ import json
 import logging
 from typing import Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from openai import APIStatusError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from jobagent.llm import client, model
+from jobagent.llm import client, fall_back, model
 from jobagent.models import Job
 
 log = logging.getLogger(__name__)
@@ -38,6 +39,12 @@ class LLMScore(BaseModel):
     hard_exclusion: bool = False        # any other hard exclusion from criteria §7 applies
     exclusion_reason: str = ""
 
+    @field_validator("lang", mode="before")
+    @classmethod
+    def _lang(cls, v):
+        """Picks the master CV: Spanish postings get the ES one, any other language (e.g. "pt") the EN one."""
+        return "es" if str(v).strip().lower().startswith("es") else "en"
+
 
 SYSTEM = """You are a strict recruiter-side evaluator. Score ONE job posting for ONE candidate using the
 candidate's criteria document below. Be conservative: over-estimating fit is the main failure mode.
@@ -67,7 +74,7 @@ Return ONLY a JSON object with exactly these keys:
   "offered" if it states relocation support or visa sponsorship, "no_sponsorship" if it rules sponsorship out
   or requires existing work authorization there, "unclear" if it says neither. Apply the criteria's
   relocation rules (leadership level only) to "hard_exclusion" and "geo"
-- "lang": language the posting is written in, "en" or "es"
+- "lang": "es" if the posting is written in Spanish, otherwise "en"
 - "english_work": "yes" | "no" | "unspecified" (English as day-to-day working language)
 - "temporary": true if the job is temporary or fixed-term (e.g. "temporal", "por X meses", "reemplazo",
   "suplencia", "licencia", "por proyecto", interim/contract-to-end); false for permanent or not stated.
@@ -127,8 +134,14 @@ def score(j: Job, criteria: str) -> LLMScore:
             {"role": "user", "content": _user(j)}]
     last = None
     for attempt in range(2):
-        r = client().chat.completions.create(model=model(), messages=msgs, max_tokens=6000,
-                                             response_format={"type": "json_object"}, temperature=0.2)
+        try:
+            r = client().chat.completions.create(model=model(), messages=msgs, max_tokens=6000,
+                                                 response_format={"type": "json_object"}, temperature=0.2)
+        except APIStatusError as e:
+            if not fall_back(e):
+                raise
+            r = client().chat.completions.create(model=model(), messages=msgs, max_tokens=6000,
+                                                 response_format={"type": "json_object"}, temperature=0.2)
         try:
             s = LLMScore.model_validate_json(_json_body(r.choices[0].message.content or ""))
             return _apply_board_rule(_apply_remote_rule(s), j)
