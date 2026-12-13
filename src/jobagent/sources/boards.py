@@ -1,5 +1,5 @@
 """Public job-board APIs and feeds (no auth): Greenhouse, Lever, Ashby, HireHive, Workday, SuccessFactors RSS,
-amazon.jobs and Michael Page."""
+SmartRecruiters, HiringRoom, amazon.jobs and Michael Page."""
 import html
 import json
 import logging
@@ -158,6 +158,8 @@ def workday(slug: str, company: str, country: str | None = None, search: list[st
 
 
 _PLACE = re.compile(r"\s*\(([^()]*)\)\s*$")
+# career sites built on SuccessFactors answer an empty search with one item saying so (Antamina, Pluz, Pluspetrol)
+_NO_OPENINGS = re.compile(r"^\s*no hay ofertas|^\s*no (job|current) (openings|opportunities)|^\s*there are no", re.I)
 
 
 def successfactors(slug: str, company: str, search: list[str] | None = None, keep=None, locale: str = "es_ES",
@@ -178,9 +180,70 @@ def successfactors(slug: str, company: str, search: list[str] | None = None, kee
             j = Job(source="successfactors", company=company, title=_PLACE.sub("", raw).strip(),
                     location=m[1] if m else "", url=link, description=_text(it.findtext("description") or ""),
                     date_posted=parsedate_to_datetime(when).date() if when else None, search_term=text or None)
-            if link and link not in found and (keep is None or keep(j)):
+            if link and link not in found and not _NO_OPENINGS.search(raw) and (keep is None or keep(j)):
                 found[link] = j
     return list(found.values())
+
+
+def smartrecruiters(slug: str, company: str, country: str = "pe", keep=None, limit: int = 100) -> list[Job]:
+    """SmartRecruiters public postings API. `slug` = the company identifier in jobs.smartrecruiters.com/<slug>/...
+    (Anglo American: AngloAmericanDeBeersGroup); `country` = ISO-2 code."""
+    base = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
+    r = httpx.get(base, params={"country": country, "limit": limit}, timeout=TIMEOUT)
+    r.raise_for_status()
+    out = []
+    for p in r.json().get("content", []):
+        loc = p.get("location") or {}
+        j = Job(source="smartrecruiters", company=company, title=p.get("name", ""),
+                location=", ".join(filter(None, [loc.get("city"), loc.get("region"), loc.get("country")])),
+                url=f"https://jobs.smartrecruiters.com/{slug}/{p['id']}", date_posted=_date(p.get("releasedDate")),
+                remote=True if loc.get("remote") else None)
+        if keep and not keep(j):
+            continue
+        try:
+            d = httpx.get(f"{base}/{p['id']}", timeout=TIMEOUT)
+            d.raise_for_status()
+            sections = (d.json().get("jobAd") or {}).get("sections") or {}
+            j = j.model_copy(update={"description": "\n".join(_text(s.get("text", "")) for s in sections.values()
+                                                                if isinstance(s, dict))})
+        except Exception as e:  # keep the posting without its text
+            log.warning("[smartrecruiters/%s] %s: %s", slug, p.get("id"), e)
+        out.append(j)
+    return out
+
+
+_HR_CARD = re.compile(r'href="(/jobs/get_vacancy/(\w+))".*?name__vacancy">(.*?)</h4>(.*?)</a>', re.S)
+_HR_PLACE = re.compile(r'hr-Location-pin[^>]*></i>(.*?)</span>', re.S)
+_HR_TEXT = re.compile(r'job-description-content">(.*?)</div>', re.S)
+
+
+def hiringroom(slug: str, company: str, keep=None, sleep: float = 0.5) -> list[Job]:
+    """HiringRoom career page `<slug>.hiringroom.com/jobs` (Luz del Sur, Cerro Verde, Chinalco). No public API:
+    the list page is server-rendered, one card per posting with title and place; the description is read only
+    for postings `keep(job)` accepts."""
+    host = f"https://{slug}.hiringroom.com"
+    r = httpx.get(f"{host}/jobs", timeout=TIMEOUT, follow_redirects=True)
+    r.raise_for_status()
+    out, seen = [], set()
+    for path, vid, title, rest in _HR_CARD.findall(r.text):
+        if vid in seen:
+            continue
+        seen.add(vid)
+        place = _HR_PLACE.search(rest)
+        j = Job(source="hiringroom", company=company, title=_text(title), url=host + path,
+                location=_text(place[1]) if place else "")
+        if keep and not keep(j):
+            continue
+        try:
+            v = httpx.get(host + path, timeout=TIMEOUT, follow_redirects=True)
+            v.raise_for_status()
+            if m := _HR_TEXT.search(v.text):
+                j = j.model_copy(update={"description": _text(m[1])})
+        except Exception as e:
+            log.warning("[hiringroom/%s] %s: %s", slug, vid, e)
+        out.append(j)
+        time.sleep(sleep)
+    return out
 
 
 def amazon(slug: str, company: str, keep=None, limit: int = 100) -> list[Job]:
@@ -266,6 +329,7 @@ def board_from_url(url: str | None) -> dict | None:
 
 
 PROVIDERS = {"greenhouse": greenhouse, "lever": lever, "ashby": ashby, "hirehive": hirehive, "workday": workday,
-             "successfactors": successfactors, "amazon": amazon, "michaelpage": michaelpage}
+             "successfactors": successfactors, "amazon": amazon, "michaelpage": michaelpage,
+             "smartrecruiters": smartrecruiters, "hiringroom": hiringroom}
 # providers that read a list first and can skip fetching postings whose title the prefilter would drop
-FILTERED = {"workday", "successfactors", "amazon", "michaelpage"}
+FILTERED = {"workday", "successfactors", "amazon", "michaelpage", "smartrecruiters", "hiringroom"}

@@ -848,6 +848,42 @@ def test_successfactors_ands_the_place_and_splits_it_from_the_title(monkeypatch)
         "Gerente de Datos", "Lima, LIM, PE", "https://jobs.acme.com/job/1/", "IA", "2026-11-09")
 
 
+def test_successfactors_skips_the_no_openings_item(monkeypatch):
+    from jobagent.sources import boards
+
+    rss = (b"<rss><channel><item><title>No hay ofertas de trabajo disponibles actualmente</title>"
+           b"<link>https://x.com/a</link></item><item><title>Jefe de TI (Lima, Peru)</title>"
+           b"<link>https://x.com/b</link></item></channel></rss>")
+    monkeypatch.setattr(boards.httpx, "get", lambda url, params, **kw: _R(content=rss))
+    assert [j.title for j in boards.successfactors("x.com", "X")] == ["Jefe de TI"]
+
+
+def test_smartrecruiters_and_hiringroom_parse(monkeypatch):
+    from jobagent.sources import boards
+
+    def sr(url, **kw):
+        if url.endswith("/postings"):
+            return _R({"content": [{"id": "1", "name": "Gerente de TI", "releasedDate": "2026-12-01T10:00:00Z",
+                                    "location": {"city": "Lima", "country": "pe"}},
+                                   {"id": "2", "name": "Operador", "location": {"city": "Moquegua"}}]})
+        return _R({"jobAd": {"sections": {"jobDescription": {"text": "<p>Datos</p>"}}}})
+    monkeypatch.setattr(boards.httpx, "get", sr)
+    [j] = boards.smartrecruiters("Acme", "Acme", keep=lambda j: "Gerente" in j.title)
+    assert (j.url, j.location, j.description, str(j.date_posted)) == (
+        "https://jobs.smartrecruiters.com/Acme/1", "Lima, pe", "Datos", "2026-12-01")
+
+    card = ('<a href="/jobs/get_vacancy/{0}" class="x"><div><h4 class="name__vacancy"> {1} </h4>'
+            '<span class="font-weight-light"> <i class="hr-Location-pin hrc-black"></i> San Isidro, Lima, Peru </span>'
+            '</div></a>')
+    listing = card.format("a1", "JEFE DE SISTEMAS") + card.format("b2", "PRACTICANTE") + card.format("a1", "JEFE DE SISTEMAS")
+    got = []
+    monkeypatch.setattr(boards.httpx, "get", lambda url, **kw: got.append(url) or _R(
+        text=listing if url.endswith("/jobs") else '<div class="job-description-content"> SAP &amp; datos </div>'))
+    [h] = boards.hiringroom("acme", "Acme", keep=lambda j: "JEFE" in j.title, sleep=0)
+    assert got == ["https://acme.hiringroom.com/jobs", "https://acme.hiringroom.com/jobs/get_vacancy/a1"]
+    assert (h.title, h.location, h.description) == ("JEFE DE SISTEMAS", "San Isidro, Lima, Peru", "SAP & datos")
+
+
 def test_amazon_and_michaelpage_parse(monkeypatch):
     from jobagent.sources import boards
 

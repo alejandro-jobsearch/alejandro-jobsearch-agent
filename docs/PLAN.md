@@ -180,3 +180,8 @@ No se ejecuta su código. Solo se usa como referencia de diseño.
 **2026-12-13 — Tope diario de OpenRouter y avisos en portugués**
 - Con Nemotron free (desde 2026-11-21) los días con más de ~50 vacantes nuevas quedaban sin puntuar hasta el día siguiente (05-dic: 33 de 102). Al recibir `429 ... free-models-per-day`, `llm.fall_back` pasa el resto de la corrida a MaaS (si `MAAS_BASE_URL` y `MAAS_API_KEY` están). Los 429 por minuto no cambian de proveedor.
 - `LLMScore.lang` acepta cualquier idioma: "es" usa el CV ES y el resto (p. ej. "pt") el EN. Antes un aviso en portugués fallaba la validación en cada intento.
+
+**2026-12-13 — Energía, petróleo y minería en Perú**
+- Nuevos lectores: `smartrecruiters` (API pública de postings por país) y `hiringroom` (la página `<slug>.hiringroom.com/jobs` se genera en el servidor; se lee la lista y la descripción solo de los títulos que pasan el prefiltro). Ambos en `FILTERED`.
+- `successfactors` ignora el ítem "No hay ofertas de trabajo disponibles" que algunos portales devuelven con la búsqueda vacía.
+- Las empresas y portales concretos se configuran en el repo de datos.
