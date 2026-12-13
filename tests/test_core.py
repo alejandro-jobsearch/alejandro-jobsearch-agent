@@ -1143,7 +1143,9 @@ def test_posting_dated_before_a_failed_application_is_that_application():
     old = Job(source="exa", company="Acme Talent", title="Subgerente de Inteligencia Artificial", url="u",
               date_posted=date(2026, 10, 22))
     assert ctx.applied_match(old)[0]
-    new = old.model_copy(update={"date_posted": date(2026, 11, 10)})
+    soon = old.model_copy(update={"date_posted": date(2026, 11, 10)})    # 15 days later: the same opening
+    assert ctx.applied_match(soon)[0]
+    new = old.model_copy(update={"date_posted": date(2026, 12, 20)})     # past RELAUNCH_DAYS: a relaunch
     same, others = ctx.applied_match(new)
     assert same is None and others[0].startswith("posible relanzamiento")
 
@@ -1404,3 +1406,43 @@ def test_apply_plan_adds_floating_photo_and_eligibility(tmp_path):
     assert [p.text for p in o.paragraphs][:3] == ["NAME", "New", "Lima | +51 | me@x | Open to relocation"]
     xml = o.paragraphs[0]._p.xml
     assert "wp:anchor" in xml and "wp:inline" not in xml and "<wp:align>right</wp:align>" in xml
+
+
+def test_wrapped_page_title_meets_recorded_role():
+    """#327: an Exa page title wraps the role in extra text; the discarded #309 must still block it."""
+    ctx = _ctx([{"company": "FullStack", "role": "Forward Deployed Engineer (Python + AI) - Remote - Latin America",
+                 "note": "DESCARTADA 2026-12-11 (Issue #309)"}])
+    j = Job(source="exa", company="FullStack", url="u", title="Forward Deployed Engineer (Python + AI) - Remote - Latin "
+            "America - FullStack is hiring a Forward Deployed Engineer (Python + AI) - Remote - Latin America in Lima")
+    assert ctx.applied_match(j)[0]
+    assert ctx.applied_match(j.model_copy(update={"title": "Engineering Manager"}))[0] is None
+
+
+def test_status_field_counts_as_failed():
+    from jobagent.state import failed
+    assert failed({"note": "POSTULADO 2026-11-01", "status": "rejected"})
+    assert failed({"note": "SIN RESPUESTA"}) and not failed({"note": "POSTULADO", "status": "interview"})
+
+
+def test_record_stage_rewrites_only_that_entry(tmp_path):
+    import yaml
+    from jobagent import postular
+    f = tmp_path / "applied.yml"
+    f.write_text("# history\ncompany_aliases:\n  WTW: [Willis]   # keep me\napplied:\n"
+                 "- company: Acme\n  role: Head of AI\n  note: 'DESCARTADA 2026-12-01 (Issue #12): copia'\n"
+                 "# a comment between entries\n"
+                 "- company: Acme\n  role: Head of AI\n  note: 'POSTULADO 2026-12-02 vía pipeline (Issue #12)'\n"
+                 "- company: Other\n  role: CTO\n  note: 'POSTULADO 2026-12-03 (Issue #120)'\n", encoding="utf-8")
+    postular.record_stage(f, 12, "screening", "2026-12-05")
+    e = postular.record_stage(f, 12, "interview", "2026-12-09", "panel técnico")
+    text = f.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)["applied"]
+    assert "# keep me" in text and "# a comment between entries" in text
+    assert data[0].get("status") is None and data[2].get("status") is None      # discard and #120 untouched
+    assert data[1]["status"] == "interview" == e["status"]
+    assert [s["stage"] for s in data[1]["stages"]] == ["screening", "interview"]
+    assert data[1]["stages"][1]["note"] == "panel técnico"
+    import pytest
+    f.write_text("applied:\n- company: A\n  role: R\n  note: 'DESCARTADA (Issue #7)'\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="only a discarded"):
+        postular.record_stage(f, 7, "rejected", "2026-12-05")

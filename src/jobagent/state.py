@@ -11,6 +11,10 @@ from rapidfuzz import fuzz
 from jobagent.models import Job, _norm
 
 FAILED = re.compile(r"RECHAZAD|REJECTED|SIN RESPUESTA|NO AVANZ", re.I)
+FAILED_STATUS = {"rejected", "no_reply"}       # applied.yml `status` (postular outcome, 2026-12-13)
+# A rejected opening that shows up again this soon is the same one re-promoted, not a relaunch (FullStack FDE
+# rejected 2026-11-30 came back on 2026-12-11 and 2026-12-13).
+RELAUNCH_DAYS = 45
 # Agency job references ("JN-082026-7089433", Michael Page / PageGroup). The same reference is the same opening,
 # however the copy spells the agency ("Michaelpage", #120 duplicated #110).
 REF = re.compile(r"\b[a-z]{2}-\d{6}-\d{5,}\b")
@@ -30,6 +34,18 @@ def _title(s: str) -> str:
 def _applied_on(note: str | None) -> date | None:
     m = APPLIED_ON.search(note or "")
     return date.fromisoformat(m[1]) if m else None
+
+
+def failed(a: dict) -> bool:
+    """The application closed with a rejection or no answer."""
+    return a.get("status") in FAILED_STATUS or bool(FAILED.search(a.get("note") or ""))
+
+
+def _contains(title: str, role: str, min_tokens: int = 4) -> bool:
+    """Every word of a distinctive recorded role appears in the title: page titles that wrap the role in extra
+    text ("<role> - FullStack is hiring a <role> in Lima...", #327) still meet the history."""
+    r = set(_title(role).split())
+    return len(r) >= min_tokens and r <= set(_title(title).split())
 
 
 def _role_variants(role: str) -> list[str]:
@@ -106,7 +122,7 @@ class Context:
         that failed does not block: the posting is new (seen postings never get here), so the search may have
         been relaunched. It goes to the history, for the reader to judge. Unless the posting is dated on or before
         the application: then it is the same opening, found again on another page (a recruiter's post of 2026-10-22
-        was the role applied to on 2026-10-26 and rejected)."""
+        was the role applied to on 2026-10-26 and rejected), or applied to less than `RELAUNCH_DAYS` before."""
         company, title = self.canon(j.company), _title(j.title)
         same, others = None, []
         refs = set(REF.findall(f"{j.title} {j.url}".lower()))
@@ -117,10 +133,11 @@ class Context:
             if fuzz.token_set_ratio(company, self.canon(a["company"])) < 85:
                 continue
             label = f'{a["company"]} — {a["role"]}' + (f' ({a["note"]})' if a.get("note") else "")
-            if a["role"] and max(fuzz.token_sort_ratio(title, _title(r)) for r in _role_variants(a["role"])) >= 80:
+            if a["role"] and any(fuzz.token_sort_ratio(title, _title(r)) >= 80 or _contains(j.title, r)
+                                 for r in _role_variants(a["role"])):
                 applied_on = _applied_on(a.get("note"))
-                if FAILED.search(a.get("note") or "") and not (j.date_posted and applied_on
-                                                                and j.date_posted <= applied_on):
+                recent = applied_on and ((j.date_posted or date.today()) - applied_on).days <= RELAUNCH_DAYS
+                if failed(a) and not recent and not (j.date_posted and applied_on and j.date_posted <= applied_on):
                     others.append(f"posible relanzamiento: {label}")
                 else:
                     same = same or label
@@ -148,9 +165,9 @@ class Context:
         company = self.canon(j.company)
         if any(fuzz.token_sort_ratio(company, self.canon(r)) >= 90 for r in referrals):
             return None
-        failed = [a["role"] for a in self.applied
-                  if fuzz.token_sort_ratio(company, self.canon(a["company"])) >= 90 and FAILED.search(a.get("note") or "")]
-        return f"{len(failed)} postulaciones sin éxito ({'; '.join(failed)}): solo con referido"             if len(failed) >= after else None
+        lost = [a["role"] for a in self.applied
+                if fuzz.token_sort_ratio(company, self.canon(a["company"])) >= 90 and failed(a)]
+        return f"{len(lost)} postulaciones sin éxito ({'; '.join(lost)}): solo con referido"             if len(lost) >= after else None
 
     def remember(self, jobs: list[Job], today: str) -> None:
         f = self.data_dir / "state" / "seen.jsonl"

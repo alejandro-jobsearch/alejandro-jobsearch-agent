@@ -4,6 +4,7 @@
     python -m jobagent.postular build   --data-dir D --work work/1 --plan work/1/plan.yml --out "CV.docx" [--pages]
     python -m jobagent.postular publish --data-dir D --issue 1 --work work/1
     python -m jobagent.postular applied --data-dir D --issue 1 --work work/1     # after the human sends it
+    python -m jobagent.postular outcome --data-dir D --issue 1 --stage interview [--date D] [--note "..."]
 
 The writing (which verified achievements to use and how to phrase them for this posting) is done by the
 operator — in practice Claude Code following the `postular` skill — into `plan.yml`:
@@ -258,22 +259,91 @@ def applied(data_dir: Path, issue: int, work: Path, when: str) -> None:
              "note": f"POSTULADO {when} vía pipeline (Issue #{issue}){ats_note}"}
     path = data_dir / "config" / "applied.yml"
     with path.open("a", encoding="utf-8") as f:
-        f.write(yaml.safe_dump([entry], allow_unicode=True, sort_keys=False, width=200))
+        f.write(yaml.safe_dump([entry], allow_unicode=True, sort_keys=False, width=100000))
     t = _tracker(data_dir)
     t.set_fields(issue, Status="Postulada")
     t.comment(issue, f"📨 Postulada el {when}.")
     print(f"#{issue}: applied.yml actualizado; tablero → Postulada")
 
 
+# Stages after sending, recorded as data in applied.yml (`status` + `stages`) instead of only in the free-text note,
+# so the funnel can be counted (2026-12-13: screenings and tests from BairesDev, AWS and 10Pearls were never noted).
+STAGES = {"screening": "Entrevista", "assessment": "Entrevista", "interview": "Entrevista", "offer": "Oferta",
+          "rejected": "Cerrada", "no_reply": "Cerrada", "withdrawn": "Cerrada"}
+
+
+def _blocks(lines: list[str]) -> list[tuple[int, int]]:
+    """(start, end) line ranges of each `applied:` entry; comments and other keys stay outside them."""
+    out, start, inside = [], None, False
+    for i, line in enumerate(lines + ["<end>"]):
+        if line.startswith("applied:"):
+            inside = True
+            continue
+        if not inside:
+            continue
+        top = not line.startswith((" ", "\t")) and line.strip() != ""
+        if top and start is not None:
+            out.append((start, i))
+            start = None
+        if line.startswith("- "):
+            start = i
+        elif top:
+            inside = line.startswith("#")
+    return out
+
+
+def record_stage(path: Path, issue: int, stage: str, when: str, note: str = "") -> dict:
+    """Set `status` and append to `stages` of the entry whose note names Issue #`issue`. Only that entry is
+    rewritten: the rest of the file (comments, quoting) is kept as it is."""
+    if stage not in STAGES:
+        sys.exit(f"stage must be one of {', '.join(STAGES)}")
+    text = path.read_bytes().decode("utf-8")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(nl)
+    tag = re.compile(rf"(Issue #|\(#|\b#){issue}\b")
+    hits = []
+    for a, b in _blocks(lines):
+        raw = "\n".join(lines[a:b])        # the raw text: an unquoted " #12" would read as a YAML comment
+        if tag.search(raw):
+            hits.append((a, b, yaml.safe_load(raw)[0], raw))
+    sent = [h for h in hits if not re.search(r"note:\s*'?\s*DESCARTAD", h[3])]
+    if not sent:
+        sys.exit(f"no sent application in applied.yml mentions Issue #{issue}"
+                 + (" (only a discarded one)" if hits else ""))
+    a, b, entry, _ = sent[-1]
+    entry["status"] = stage
+    entry.setdefault("stages", []).append({"date": when, "stage": stage, **({"note": note} if note else {})})
+    dumped = yaml.safe_dump([entry], allow_unicode=True, sort_keys=False, width=100000).rstrip("\n").split("\n")
+    lines[a:b] = dumped
+    new = nl.join(lines)
+    yaml.safe_load(new)                                   # never leave a file the pipeline cannot read
+    path.write_bytes(new.encode("utf-8"))
+    return entry
+
+
+def outcome(data_dir: Path, issue: int, stage: str, when: str, note: str, board: bool = True) -> None:
+    entry = record_stage(data_dir / "config" / "applied.yml", issue, stage, when, note)
+    print(f"#{issue} {entry['company']}: {stage} ({when})")
+    if board:
+        t = _tracker(data_dir)
+        t.set_fields(issue, Status=STAGES[stage])
+        t.comment(issue, f"📍 {stage} el {when}" + (f": {note}" if note else ""))
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("fetch", "build", "publish", "applied"):
+    for name in ("fetch", "build", "publish", "applied", "outcome"):
         s = sub.add_parser(name)
         s.add_argument("--data-dir", required=True, type=Path)
-        s.add_argument("--work", required=True, type=Path)
-        if name in ("fetch", "publish", "applied"):
+        s.add_argument("--work", required=name != "outcome", type=Path)
+        if name == "outcome":
+            s.add_argument("--stage", required=True, choices=list(STAGES))
+            s.add_argument("--date", default=__import__("datetime").date.today().isoformat())
+            s.add_argument("--note", default="")
+            s.add_argument("--no-board", action="store_true", help="only applied.yml, leave the board card")
+        if name in ("fetch", "publish", "applied", "outcome"):
             s.add_argument("--issue", required=True, type=int)
         if name == "applied":
             s.add_argument("--date", default=__import__("datetime").date.today().isoformat())
@@ -291,6 +361,8 @@ def main() -> int:
         build(a.data_dir, a.work, a.plan, a.out, a.pages, a.master_dir)
     elif a.cmd == "publish":
         publish(a.data_dir, a.issue, a.work, a.deck)
+    elif a.cmd == "outcome":
+        outcome(a.data_dir, a.issue, a.stage, a.date, a.note, board=not a.no_board)
     else:
         applied(a.data_dir, a.issue, a.work, a.date)
     return 0
