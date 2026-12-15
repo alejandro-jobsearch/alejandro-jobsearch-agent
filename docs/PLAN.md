@@ -185,3 +185,8 @@ No se ejecuta su código. Solo se usa como referencia de diseño.
 - Nuevos lectores: `smartrecruiters` (API pública de postings por país) y `hiringroom` (la página `<slug>.hiringroom.com/jobs` se genera en el servidor; se lee la lista y la descripción solo de los títulos que pasan el prefiltro). Ambos en `FILTERED`.
 - `successfactors` ignora el ítem "No hay ofertas de trabajo disponibles" que algunos portales devuelven con la búsqueda vacía.
 - Las empresas y portales concretos se configuran en el repo de datos.
+
+**2026-12-15 — Descripciones de LinkedIn vacías en CI**
+- Desde fines de noviembre, las vacantes de LinkedIn que creaba la corrida diaria llegaban sin descripción: desde GitHub Actions el lector de la página del aviso devuelve vacío (desde una conexión doméstica funciona). Se puntuaban solo por el título.
+- Nuevo nodo `describe` entre `company_check` y `mark_applied`: pide al índice de Exa (`/contents`, mismo `EXA_API_KEY` que Bumeran) el texto de las vacantes nuevas de LinkedIn sin descripción y corta el pie de la página. No lee LinkedIn directamente ni rodea el bloqueo.
+- Las que el índice no tiene quedan vacías y van a la lista de triage del Digest (`title_only`), en vez de puntuarse por el título. La estadística `linkedin_no_description` las cuenta.

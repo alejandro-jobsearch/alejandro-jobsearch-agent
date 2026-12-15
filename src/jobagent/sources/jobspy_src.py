@@ -59,6 +59,46 @@ def _with_details(j: Job, d: dict) -> Job:
         "currency": getattr(pay, "currency", None) or j.currency})
 
 
+EXA_CONTENTS = "https://api.exa.ai/contents"
+EXA_MAX_TEXT = 8000
+MIN_TEXT = 300
+# the job page goes on with LinkedIn's criteria list and footer
+_PAGE_END = re.compile(r"^\s*(?:[-*]\s*)?#+\s*Seniority level|^\s*©\s*\d{4}|Agree & Join LinkedIn", re.M)
+
+
+def _exa_text(text: str) -> str:
+    """The posting part of an Exa copy of a LinkedIn job page, or "" when it is too short to judge by."""
+    body = text[:m.start()] if (m := _PAGE_END.search(text)) else text
+    body = body.strip()
+    return body if len(body) >= MIN_TEXT else ""
+
+
+def describe(jobs: list[Job], api_key: str | None) -> list[Job]:
+    """Fill the description of LinkedIn postings that came without one (2026-12-15). From GitHub Actions the job
+    page reader returns nothing (it works from a home connection), so for weeks LinkedIn postings were scored from
+    the title alone. This asks the Exa index for its copy of those pages, as Bumeran does: it never fetches
+    LinkedIn itself nor works around a block. Postings the index lacks stay empty and go to the triage list."""
+    todo = [j for j in jobs if j.source == "linkedin" and not j.description.strip() and _JOB_ID.search(j.url)]
+    if not todo or not api_key:
+        return jobs
+    import httpx
+
+    urls = sorted({j.url for j in todo})
+    try:
+        r = httpx.post(EXA_CONTENTS, headers={"x-api-key": api_key}, timeout=httpx.Timeout(90),
+                       json={"urls": urls, "text": {"maxCharacters": EXA_MAX_TEXT}})
+        r.raise_for_status()
+        texts = {x.get("url"): _exa_text(x.get("text") or "") for x in r.json().get("results", [])}
+    except (httpx.HTTPError, ValueError) as e:
+        log.warning("[jobspy] Exa descriptions: %s", e)
+        return jobs
+    ids = {id(j) for j in todo}
+    out = [j.model_copy(update={"description": texts[j.url]}) if id(j) in ids and texts.get(j.url) else j for j in jobs]
+    log.info("[jobspy] Exa descriptions: %d of %d LinkedIn postings without one", sum(bool(texts.get(u)) for u in urls),
+             len(urls))
+    return out
+
+
 def search(terms: list[str], locations: list[dict], sites: list[str], hours_old: int,
            per_term: int, sleep: float = 4.0, fetch_description: bool = True,
            max_minutes: float | None = None, keep: Callable[[Job], bool] | None = None,

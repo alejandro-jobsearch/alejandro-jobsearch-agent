@@ -1482,3 +1482,73 @@ def test_record_stage_rewrites_only_that_entry(tmp_path):
     f.write_text("applied:\n- company: A\n  role: R\n  note: 'DESCARTADA (Issue #7)'\n", encoding="utf-8")
     with pytest.raises(SystemExit, match="only a discarded"):
         postular.record_stage(f, 7, "rejected", "2026-12-05")
+
+
+LINKEDIN_EXA_TEXT = """# AI Program Manager at Encora Inc. — Lima, Peru | LinkedIn Jobs
+
+ Encora Inc. Lima, Peru
+
+ 10 hours ago
+
+ Be among the first 25 applicants
+
+Job Title: AI Program Manager. Location: Residents in Peru, Colombia, Mexico. Work Modality: Remote.
+Key Responsibilities: lead and govern multiple Enterprise AI programs, define program roadmaps, governance
+frameworks and integrated project plans; oversee scope, budgets, resource allocation, dependencies, risks and
+quality; manage vendor relationships and contracts; report progress and risks to executive stakeholders.
+
+- ### Seniority level
+
+ Mid-Senior level
+
+© 2026 Agree & Join LinkedIn"""
+
+
+def test_linkedin_describe_fills_empty_postings_from_the_exa_index(monkeypatch):
+    import httpx
+    from jobagent.sources import jobspy_src
+
+    empty = Job(source="linkedin", company="Encora", title="AI Program Manager",
+                url="https://www.linkedin.com/jobs/view/4501985558", description="")
+    missing = Job(source="linkedin", company="X", title="Gerente de TI",
+                  url="https://www.linkedin.com/jobs/view/111", description="")
+    full = Job(source="linkedin", company="Y", title="Arquitecto", url="https://www.linkedin.com/jobs/view/222",
+               description="ya tiene texto")
+    other = Job(source="indeed", company="Z", title="Head of AI", url="https://pe.indeed.com/viewjob?jk=1", description="")
+    jobs = [empty, missing, full, other]
+    assert jobspy_src.describe(jobs, None) is jobs
+
+    sent = {}
+    def post(url, headers, json, timeout):
+        sent.update(url=url, json=json)
+        return httpx.Response(200, json={"results": [{"url": empty.url, "text": LINKEDIN_EXA_TEXT},
+                                                     {"url": missing.url, "text": "# Sign in | LinkedIn"}]},
+                              request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", post)
+    got = jobspy_src.describe(jobs, "key")
+    assert sent["json"]["urls"] == sorted([empty.url, missing.url])     # only empty LinkedIn job pages
+    assert "Residents in Peru" in got[0].description and "Seniority level" not in got[0].description
+    assert "Agree & Join" not in got[0].description
+    assert got[1].description == "" and got[2] is full and got[3] is other   # a login stub stays empty
+
+    def down(*a, **k):
+        raise httpx.ConnectError("down")
+    monkeypatch.setattr(httpx, "post", down)
+    assert jobspy_src.describe(jobs, "key") is jobs
+
+
+def test_linkedin_posting_still_without_description_goes_to_triage():
+    from jobagent.graph import title_only
+
+    view = Job(source="linkedin", company="X", title="Gerente de TI", url="https://www.linkedin.com/jobs/view/1",
+               description="")
+    assert title_only(view)
+    assert not title_only(view.model_copy(update={"description": "texto " * 100}))
+
+
+def test_graph_runs_describe_between_company_check_and_mark_applied():
+    from jobagent import graph
+
+    g = graph.build().get_graph()
+    edges = {(e.source, e.target) for e in g.edges}
+    assert ("company_check", "describe") in edges and ("describe", "mark_applied") in edges

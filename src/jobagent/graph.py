@@ -214,6 +214,16 @@ def company_check(state: State) -> dict:
     return {"jobs": kept, "stats": {"consultancy_dropped": len(dropped)}}
 
 
+def describe(state: State) -> dict:
+    """LinkedIn postings still without a description (job page unreadable from CI): their text from the Exa index,
+    only for the new ones that passed the filters, before scoring."""
+    if "describe" in state["options"].get("skip", []):
+        return {}
+    jobs = jobspy_src.describe(state["jobs"], os.environ.get("EXA_API_KEY"))
+    empty = sum(j.source == "linkedin" and not j.description.strip() for j in jobs)
+    return {"jobs": jobs, "stats": {"linkedin_no_description": empty}}
+
+
 def mark_applied(state: State) -> dict:
     """History match, plus the company pause (criteria §13): after N cold applications there that were rejected
     or got no answer, the company is skipped until a referral is listed in config `company_pause.referrals`."""
@@ -247,6 +257,8 @@ def title_only(j: Job) -> bool:
     not scoring."""
     if j.description in (bumeran.NO_DESCRIPTION, boards.MP_NO_DESCRIPTION):
         return True
+    if j.source == "linkedin" and "/jobs/view/" in j.url and not j.description.strip():
+        return True     # job page unreadable and not in the Exa index (2026-12-15): it was scored from the title
     return j.source == "exa" and "linkedin.com/posts/" not in j.url and len(j.description.strip()) < THIN_PAGE
 
 
@@ -340,7 +352,7 @@ def build():
     for name, fn in [("source_boards", source_boards), ("source_jobspy", source_jobspy),
                      ("source_remote", source_remote), ("source_exa", source_exa), ("source_bumeran", source_bumeran),
                      ("prefilter", prefilter),
-                     ("unseen", unseen), ("company_check", company_check), ("mark_applied", mark_applied), ("score_one", score_one),
+                     ("unseen", unseen), ("company_check", company_check), ("describe", describe), ("mark_applied", mark_applied), ("score_one", score_one),
                      ("passthrough", passthrough), ("summarize", summarize), ("track", track),
                      ("remember", remember)]:
         g.add_node(name, fn)
@@ -352,7 +364,8 @@ def build():
     g.add_edge(["source_boards", "source_jobspy", "source_remote", "source_exa", "source_bumeran"], "prefilter")
     g.add_edge("prefilter", "unseen")
     g.add_edge("unseen", "company_check")
-    g.add_edge("company_check", "mark_applied")
+    g.add_edge("company_check", "describe")
+    g.add_edge("describe", "mark_applied")
     g.add_conditional_edges("mark_applied", fan_out, ["score_one", "passthrough"])
     g.add_edge("score_one", "summarize")
     g.add_edge("passthrough", "summarize")
